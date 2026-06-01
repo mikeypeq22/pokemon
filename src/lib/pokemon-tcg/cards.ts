@@ -67,6 +67,14 @@ export type SearchCardsOptions = {
   orderBy?: string;
 };
 
+export type SearchCardsResult = {
+  cards: ExternalPokemonCard[];
+  page: number;
+  pageSize: number;
+  count: number;
+  totalCount: number;
+};
+
 export type GetSetsOptions = {
   query?: string;
   page?: number;
@@ -92,23 +100,44 @@ export class PokemonTcgApiError extends Error {
 }
 
 export async function searchCards(query: string, options: SearchCardsOptions = {}) {
+  const result = await searchCardsPage(query, options);
+
+  return result.cards;
+}
+
+export async function searchCardsPage(query: string, options: SearchCardsOptions = {}): Promise<SearchCardsResult> {
   const trimmedQuery = query.trim();
+  const page = normalizePage(options.page);
+  const pageSize = normalizePageSize(options.pageSize, defaultCardPageSize);
 
   if (!isSearchableQuery(trimmedQuery)) {
-    return [];
+    return {
+      cards: [],
+      count: 0,
+      page,
+      pageSize,
+      totalCount: 0
+    };
   }
 
   const params = new URLSearchParams({
     q: buildSearchQuery(trimmedQuery),
-    page: normalizePage(options.page).toString(),
-    pageSize: normalizePageSize(options.pageSize, defaultCardPageSize).toString(),
+    page: page.toString(),
+    pageSize: pageSize.toString(),
     orderBy: options.orderBy ?? "set.name,number",
     select: getCardSelectFields()
   });
 
   const payload = await requestPokemonTcgList<PokemonTcgCard>("/cards", params, 60 * 60);
+  const cards = (payload.data ?? []).map(toExternalPokemonCard);
 
-  return (payload.data ?? []).map(toExternalPokemonCard);
+  return {
+    cards,
+    count: payload.count ?? cards.length,
+    page: payload.page ?? page,
+    pageSize: payload.pageSize ?? pageSize,
+    totalCount: payload.totalCount ?? cards.length
+  };
 }
 
 export async function getCardById(cardId: string) {
@@ -217,23 +246,62 @@ function isSearchableQuery(query: string) {
 }
 
 function buildSearchQuery(query: string) {
-  const safeQuery = escapeQueryValue(query);
-  const lastToken = query.split(/\s+/).at(-1) ?? query;
-  const safeLastToken = escapeQueryValue(lastToken);
+  const parsedQuery = parseCardSearchQuery(query);
 
   if (/^[a-z0-9_-]+-\d+[a-z_]*$/i.test(query)) {
-    return `id:${safeQuery}`;
+    return `id:${escapeQueryValue(query)}`;
   }
 
-  if (/^\d+[a-z_]*$/i.test(query)) {
+  if (parsedQuery.cardNumber && parsedQuery.nameTokens.length > 0) {
+    return [...toNameClauses(parsedQuery.nameTokens), `number:${escapeQueryValue(parsedQuery.cardNumber)}`].join(" ");
+  }
+
+  if (parsedQuery.cardNumber) {
+    const safeQuery = escapeQueryValue(parsedQuery.cardNumber);
+
     return `(number:${safeQuery} OR name:${safeQuery}*)`;
   }
 
-  if (query.includes(" ")) {
-    return `(name:"${safeQuery}" OR set.name:"${safeQuery}" OR number:${safeLastToken})`;
+  if (parsedQuery.nameTokens.length > 1) {
+    const nameClauses = toNameClauses(parsedQuery.nameTokens).join(" ");
+    const setClauses = toSetClauses(parsedQuery.nameTokens).join(" ");
+    const safeQuery = escapeQueryValue(query);
+
+    return `(${nameClauses} OR ${setClauses} OR name:"${safeQuery}" OR set.name:"${safeQuery}")`;
   }
 
+  const safeQuery = escapeQueryValue(query);
+
   return `(name:${safeQuery}* OR set.name:${safeQuery}* OR number:${safeQuery})`;
+}
+
+function parseCardSearchQuery(query: string) {
+  const trimmedQuery = query.trim();
+  const fractionMatch = trimmedQuery.match(/\b(\d+[a-z_]*)\s*\/\s*\d+[a-z_]*\b/i);
+  const trailingNumberMatch = trimmedQuery.match(/\b(\d+[a-z_]*)\b\s*$/i);
+  const cardNumber = fractionMatch?.[1] ?? (trailingNumberMatch && /\s/.test(trimmedQuery) ? trailingNumberMatch[1] : "");
+  const queryWithoutNumber = cardNumber
+    ? trimmedQuery
+        .replace(/\b\d+[a-z_]*\s*\/\s*\d+[a-z_]*\b/i, " ")
+        .replace(/\b\d+[a-z_]*\b\s*$/i, " ")
+    : trimmedQuery;
+  const nameTokens = queryWithoutNumber
+    .split(/[^a-z0-9]+/i)
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0 && !/^\d+[a-z_]*$/i.test(token));
+
+  return {
+    cardNumber,
+    nameTokens
+  };
+}
+
+function toNameClauses(tokens: string[]) {
+  return tokens.map((token) => `name:${escapeQueryValue(token)}*`);
+}
+
+function toSetClauses(tokens: string[]) {
+  return tokens.map((token) => `set.name:${escapeQueryValue(token)}*`);
 }
 
 function buildSetSearchQuery(query: string) {

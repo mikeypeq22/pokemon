@@ -49,6 +49,16 @@ type SaveResult = {
   };
 };
 
+type SearchPayload = {
+  cards?: ExternalPokemonCard[];
+  count?: number;
+  hasMore?: boolean;
+  message?: string;
+  page?: number;
+  pageSize?: number;
+  totalCount?: number;
+};
+
 const defaultForm: AddCardForm = {
   variant: "normal",
   customVariant: "",
@@ -61,6 +71,8 @@ const defaultForm: AddCardForm = {
   forTrade: false
 };
 
+const searchResultsPageSize = 24;
+
 export function AddCardFlow() {
   const router = useRouter();
   const [query, setQuery] = useState("");
@@ -68,6 +80,9 @@ export function AddCardFlow() {
   const [selectedCard, setSelectedCard] = useState<ExternalPokemonCard | null>(null);
   const [form, setForm] = useState<AddCardForm>(defaultForm);
   const [searchStatus, setSearchStatus] = useState<"idle" | "loading" | "error" | "done">("idle");
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMoreResults, setHasMoreResults] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [message, setMessage] = useState("");
   const [isPending, startTransition] = useTransition();
@@ -85,27 +100,54 @@ export function AddCardFlow() {
     setSearchStatus("loading");
     setSaveStatus("idle");
     setMessage("");
+    setCurrentPage(1);
+    setTotalCount(0);
+    setHasMoreResults(false);
 
     try {
-      const response = await fetch(`/api/pokemon/cards?query=${encodeURIComponent(query)}`);
-      const payload = (await response.json()) as {
-        cards?: ExternalPokemonCard[];
-        message?: string;
-      };
+      const payload = await fetchSearchResults(query, 1);
+      const cards = payload.cards ?? [];
 
-      if (!response.ok) {
-        throw new Error(payload.message ?? "Card search failed.");
-      }
-
-      setResults(payload.cards ?? []);
+      setResults(cards);
       setSelectedCard(null);
       setSearchStatus("done");
-      setMessage(payload.cards?.length ? "" : "No matching cards found.");
+      setCurrentPage(payload.page ?? 1);
+      setTotalCount(payload.totalCount ?? cards.length);
+      setHasMoreResults(Boolean(payload.hasMore));
+      setMessage(cards.length ? "" : "No matching cards found. Try a card number like 35/149 or a set name.");
     } catch (error) {
       setResults([]);
       setSelectedCard(null);
       setSearchStatus("error");
+      setCurrentPage(1);
+      setTotalCount(0);
+      setHasMoreResults(false);
       setMessage(error instanceof Error ? error.message : "Card search failed.");
+    }
+  }
+
+  async function loadMoreResults() {
+    if (!hasMoreResults || searchStatus === "loading") {
+      return;
+    }
+
+    const nextPage = currentPage + 1;
+
+    setSearchStatus("loading");
+    setMessage("");
+
+    try {
+      const payload = await fetchSearchResults(query, nextPage);
+      const nextCards = payload.cards ?? [];
+
+      setResults((currentResults) => mergeCardsById(currentResults, nextCards));
+      setCurrentPage(payload.page ?? nextPage);
+      setTotalCount(payload.totalCount ?? totalCount);
+      setHasMoreResults(Boolean(payload.hasMore));
+      setSearchStatus("done");
+    } catch (error) {
+      setSearchStatus("error");
+      setMessage(error instanceof Error ? error.message : "More cards could not be loaded.");
     }
   }
 
@@ -177,6 +219,9 @@ export function AddCardFlow() {
     setSelectedCard(null);
     setForm(defaultForm);
     setSearchStatus("idle");
+    setCurrentPage(1);
+    setTotalCount(0);
+    setHasMoreResults(false);
     setSaveStatus("idle");
     setMessage("");
   }
@@ -218,6 +263,9 @@ export function AddCardFlow() {
               value={query}
             />
           </span>
+          <span className="text-xs leading-5 text-slate-500">
+            Tip: exact card numbers like 35/149 narrow large Pokemon searches quickly.
+          </span>
         </label>
         <button
           className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-binder-red px-5 py-2 text-sm font-black text-white shadow-sm transition hover:bg-binder-ink disabled:cursor-not-allowed disabled:opacity-60 lg:self-end"
@@ -237,7 +285,9 @@ export function AddCardFlow() {
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-xl font-black text-binder-ink">Search results</h2>
-            <span className="text-sm font-semibold text-slate-600">{results.length} cards</span>
+            <span className="text-sm font-semibold text-slate-600">
+              {getSearchResultCountLabel(results.length, totalCount, searchStatus)}
+            </span>
           </div>
 
           {results.length === 0 && searchStatus !== "loading" ? (
@@ -260,6 +310,26 @@ export function AddCardFlow() {
               />
             ))}
           </div>
+
+          {results.length > 0 ? (
+            <div className="rounded-lg border border-slate-300 bg-white/90 p-4 shadow-sm">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-sm font-semibold leading-6 text-slate-700">
+                  Showing {results.length.toLocaleString()} of {totalCount.toLocaleString()} matches.
+                  {hasMoreResults ? " Load another page when you need more options." : ""}
+                </p>
+                <button
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-black text-binder-ink transition hover:border-binder-teal hover:bg-binder-mint disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={!hasMoreResults || searchStatus === "loading"}
+                  onClick={loadMoreResults}
+                  type="button"
+                >
+                  {searchStatus === "loading" && hasMoreResults ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <Search aria-hidden="true" className="h-4 w-4" />}
+                  {hasMoreResults ? "Load more cards" : "All matches loaded"}
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
 
         <aside className="space-y-4 xl:sticky xl:top-28 xl:self-start">
@@ -414,6 +484,48 @@ export function AddCardFlow() {
       </div>
     </section>
   );
+}
+
+async function fetchSearchResults(query: string, page: number) {
+  const params = new URLSearchParams({
+    page: page.toString(),
+    pageSize: searchResultsPageSize.toString(),
+    query
+  });
+  const response = await fetch(`/api/pokemon/cards?${params.toString()}`);
+  const payload = (await response.json()) as SearchPayload;
+
+  if (!response.ok) {
+    throw new Error(payload.message ?? "Card search failed.");
+  }
+
+  return payload;
+}
+
+function mergeCardsById(currentCards: ExternalPokemonCard[], nextCards: ExternalPokemonCard[]) {
+  const seenIds = new Set(currentCards.map((card) => card.id));
+  const mergedCards = [...currentCards];
+
+  nextCards.forEach((card) => {
+    if (!seenIds.has(card.id)) {
+      seenIds.add(card.id);
+      mergedCards.push(card);
+    }
+  });
+
+  return mergedCards;
+}
+
+function getSearchResultCountLabel(resultCount: number, totalCount: number, searchStatus: string) {
+  if (searchStatus === "loading" && resultCount === 0) {
+    return "Searching...";
+  }
+
+  if (totalCount > resultCount) {
+    return `${resultCount.toLocaleString()} of ${totalCount.toLocaleString()} cards`;
+  }
+
+  return `${resultCount.toLocaleString()} cards`;
 }
 
 function SearchResultCard({
